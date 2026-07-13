@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 *.pyc
 
+# Rust
+target/
+rust_exec_service/target/
+
 # Environments
 .venv/
 venv/
