@@ -1,0 +1,1 @@
+import json, time; d=json.load(open(" /home/ubuntu/bot/positions_state.json\)); print(d.get(\SOL/USDT:USDT\, {}).get(\_status\)); print(d.get(\SOL/USDT:USDT\, {}).get(\expires_at\)); print(time.time())

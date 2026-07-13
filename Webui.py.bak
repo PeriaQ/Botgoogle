@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""
+Bot Dashboard — webui.py
+Flask + SocketIO real-time dashboard for trading_bot_v8_3
+"""
+
+import os
+import json
+import time
+import subprocess
+import signal
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from collections import deque
+
+from flask import Flask, render_template_string, jsonify, request
+from flask_socketio import SocketIO, emit
+
+# Загружаем .env если есть
+_env_path = Path(__file__).parent / ".env"
+if _env_path.exists():
+    for _line in _env_path.read_text().splitlines():
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _, _v = _line.partition("=")
+            os.environ.setdefault(_k.strip(), _v.strip())
+
+# ==================== CONFIG ====================
+POSITIONS_FILE   = "positions_state.json"
+DATASET_FILE     = "training_dataset.jsonl"
+EQUITY_LOG_FILE  = "equity_curve.jsonl"
+BOT_SCRIPT       = "trading_bot_v8_3.py"
+PORT             = int(os.getenv("WEBUI_PORT", 5000))
+HOST             = os.getenv("WEBUI_HOST", "0.0.0.0")
+LOG_LINES        = 200  # строк лога держим в памяти
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = "botdashboard2024"
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
+
+# ==================== STATE ====================
+bot_process: subprocess.Popen = None
+log_buffer: deque = deque(maxlen=LOG_LINES)
+log_lock = threading.Lock()
+
+# ==================== HELPERS ====================
+
+def read_positions() -> dict:
+    try:
+        if Path(POSITIONS_FILE).exists():
+            with open(POSITIONS_FILE, encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def read_stats() -> dict:
+    trades, wins, losses = [], [], []
+    total_pnl = 0.0
+    try:
+        if Path(DATASET_FILE).exists():
+            with open(DATASET_FILE, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                        trades.append(r)
+                        pnl = float(r.get("pnl", 0))
+                        total_pnl += pnl
+                        if r.get("outcome") == "WIN":
+                            wins.append(pnl)
+                        else:
+                            losses.append(pnl)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    total = len(trades)
+    winrate = round(len(wins) / total * 100, 1) if total > 0 else 0
+    avg_win  = round(sum(wins)   / len(wins),   4) if wins   else 0
+    avg_loss = round(sum(losses) / len(losses), 4) if losses else 0
+    rr = round(abs(avg_win / avg_loss), 2) if avg_loss else 0
+
+    # Last 20 trades for sparkline
+    recent = trades[-20:] if len(trades) >= 20 else trades
+    equity_curve = []
+    running = 0.0
+    for t in recent:
+        running += float(t.get("pnl", 0))
+        equity_curve.append(round(running, 3))
+
+    # Symbol breakdown
+    sym_stats: dict = {}
+    for t in trades:
+        sym = t.get("symbol", "?").split("/")[0]
+        sym_stats.setdefault(sym, {"w": 0, "l": 0, "pnl": 0.0, "wins_pnl": [], "losses_pnl": []})
+        pnl_t = float(t.get("pnl", 0))
+        sym_stats[sym]["pnl"] += pnl_t
+        if t.get("outcome") == "WIN":
+            sym_stats[sym]["w"] += 1
+            sym_stats[sym]["wins_pnl"].append(pnl_t)
+        else:
+            sym_stats[sym]["l"] += 1
+            sym_stats[sym]["losses_pnl"].append(pnl_t)
+
+    sym_table = []
+    for sym, s in sorted(sym_stats.items(), key=lambda x: x[1]["w"] + x[1]["l"], reverse=True)[:10]:
+        tot = s["w"] + s["l"]
+        aw = round(sum(s["wins_pnl"])   / len(s["wins_pnl"]),   4) if s["wins_pnl"]   else 0
+        al = round(sum(s["losses_pnl"]) / len(s["losses_pnl"]), 4) if s["losses_pnl"] else 0
+        sym_table.append({
+            "symbol": sym,
+            "trades": tot,
+            "wr": round(s["w"] / tot * 100, 1) if tot else 0,
+            "pnl": round(s["pnl"], 3),
+            "avg_win": aw,
+            "avg_loss": al,
+        })
+
+    return {
+        "total": total,
+        "wins": len(wins),
+        "losses": len(losses),
+        "winrate": winrate,
+        "total_pnl": round(total_pnl, 4),
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "rr": rr,
+        "equity_curve": equity_curve,
+        "sym_table": sym_table,
+    }
+
+
+def read_equity_log(limit: int = 60) -> list:
+    rows = []
+    try:
+        if Path(EQUITY_LOG_FILE).exists():
+            with open(EQUITY_LOG_FILE, encoding="utf-8") as f:
+                lines = f.readlines()
+            for line in lines[-limit:]:
+                try:
+                    rows.append(json.loads(line.strip()))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return rows
+
+
+def bot_is_running() -> bool:
+    global bot_process
+    if bot_process is None:
+        return False
+    return bot_process.poll() is None
+
+
+def get_bot_pid() -> int:
+    if bot_process and bot_process.poll() is None:
+        return bot_process.pid
+    return 0
+
+
+# ==================== LOG STREAMER ====================
+def stream_logs():
+    """Background thread: читает stdout бота и пушит в socketio."""
+    global bot_process
+    while True:
+        if bot_process and bot_process.stdout:
+            line = bot_process.stdout.readline()
+            if line:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                with log_lock:
+                    log_buffer.append(text)
+                socketio.emit("log_line", {"line": text})
+            elif bot_process.poll() is not None:
+                # процесс завершился
+                time.sleep(0.5)
+        else:
+            time.sleep(0.5)
+
+
+log_thread = threading.Thread(target=stream_logs, daemon=True)
+log_thread.start()
+
+
+# ==================== HTML TEMPLATE ====================
+HTML = """<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🤖 Bot Dashboard v8.3</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.4/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --card2: #1c2128; --border: #30363d;
+    --green: #3fb950; --red: #f85149; --yellow: #d29922;
+    --blue: #58a6ff; --purple: #bc8cff; --text: #c9d1d9; --muted: #8b949e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', 'Courier New', monospace; font-size: 13px; min-height: 100vh; }
+
+  /* ── Header ── */
+  .header {
+    background: var(--card); border-bottom: 1px solid var(--border);
+    padding: 10px 20px; display: flex; align-items: center; gap: 14px; position: sticky; top: 0; z-index: 100;
+  }
+  .header h1 { font-size: 15px; color: var(--blue); font-weight: 600; letter-spacing: .5px; }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); flex-shrink: 0; }
+  .status-dot.running { background: var(--green); animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(63,185,80,.4)} 50%{opacity:.8;box-shadow:0 0 0 5px rgba(63,185,80,0)} }
+  .pid-badge { background: var(--card2); border: 1px solid var(--border); border-radius: 20px; padding: 2px 10px; color: var(--muted); font-size: 11px; }
+  .btn { padding: 5px 14px; border: none; border-radius: 6px; cursor: pointer; font-size: 12px; font-family: inherit; font-weight: 500; transition: opacity .15s; }
+  .btn:hover { opacity: .85; }
+  .btn-green { background: var(--green); color: #000; }
+  .btn-red   { background: var(--red);   color: #fff; }
+  .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+  /* ── Tab nav ── */
+  .tab-nav {
+    background: var(--card); border-bottom: 1px solid var(--border);
+    display: flex; gap: 0; padding: 0 20px;
+  }
+  .tab-btn {
+    padding: 10px 18px; cursor: pointer; font-size: 12px; font-family: inherit;
+    background: none; border: none; color: var(--muted); border-bottom: 2px solid transparent;
+    margin-bottom: -1px; transition: color .15s, border-color .15s; white-space: nowrap;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--blue); border-bottom-color: var(--blue); }
+  .tab-pane { display: none; animation: fadeIn .15s ease; }
+  .tab-pane.active { display: block; }
+  @keyframes fadeIn { from{opacity:0;transform:translateY(4px)} to{opacity:1;transform:none} }
+
+  /* ── Layout helpers ── */
+  .page-pad { padding: 16px 18px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media(max-width:900px){ .grid-4{grid-template-columns:1fr 1fr;} .grid-3{grid-template-columns:1fr 1fr;} }
+  @media(max-width:560px){ .grid-4{grid-template-columns:1fr 1fr;} .grid-2{grid-template-columns:1fr;} .grid-3{grid-template-columns:1fr;} }
+
+  /* ── Card ── */
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card-title { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 10px; font-weight: 600; }
+
+  /* ── KPI card ── */
+  .kpi-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .kpi-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
+  .kpi-value { font-size: 26px; font-weight: 700; line-height: 1; }
+  .kpi-sub   { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+  /* ── Stat rows ── */
+  .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid #1e2530; }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-label { color: var(--muted); font-size: 12px; }
+
+  /* ── Colors ── */
+  .val-green  { color: var(--green);  font-weight: 700; }
+  .val-red    { color: var(--red);    font-weight: 700; }
+  .val-blue   { color: var(--blue);   font-weight: 700; }
+  .val-yellow { color: var(--yellow); font-weight: 700; }
+  .val-purple { color: var(--purple); font-weight: 700; }
+  .text-muted { color: var(--muted); }
+
+  /* ── Position cards ── */
+  .pos-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .pos-card {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    transition: border-color .2s;
+  }
+  .pos-card:hover { border-color: var(--blue); }
+  .pos-card.long-card  { border-left: 3px solid var(--green); }
+  .pos-card.short-card { border-left: 3px solid var(--red); }
+  .pos-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .pos-sym { font-size: 16px; font-weight: 700; color: var(--text); }
+  .pos-badge { padding: 2px 10px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+  .pos-badge.long  { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.3); }
+  .pos-badge.short { background: rgba(248,81,73,.15); color: var(--red);   border: 1px solid rgba(248,81,73,.3); }
+  .pos-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .pos-field { background: var(--bg); border-radius: 6px; padding: 6px 8px; }
+  .pos-field-label { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; margin-bottom: 2px; }
+  .pos-field-value { font-size: 13px; font-weight: 600; }
+  .pos-footer { margin-top: 10px; display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .pnl-bar { height: 4px; border-radius: 2px; margin-top: 8px; background: var(--border); }
+  .pnl-bar-fill { height: 100%; border-radius: 2px; transition: width .3s; }
+
+  /* ── Log ── */
+  .log-wrap { display: flex; flex-direction: column; height: calc(100vh - 120px); min-height: 300px; }
+  .log-toolbar { display: flex; gap: 8px; align-items: center; padding-bottom: 8px; flex-wrap: wrap; }
+  .log-box {
+    flex: 1; background: #090c10; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; overflow-y: auto; font-size: 11.5px; line-height: 1.7; font-family: 'Courier New', monospace;
+  }
+  .log-box .l-info  { color: var(--text); }
+  .log-box .l-warn  { color: var(--yellow); }
+  .log-box .l-error { color: var(--red); font-weight: 600; }
+  .log-box .l-open  { color: var(--green); }
+  .log-box .l-close { color: #79c0ff; }
+  .log-box .l-block { color: var(--muted); }
+  .log-box .l-score { color: var(--purple); }
+  .log-filter-btn { padding: 3px 10px; border-radius: 20px; border: 1px solid var(--border); background: none; color: var(--muted); font-size: 11px; cursor: pointer; font-family: inherit; }
+  .log-filter-btn.active { background: var(--blue); color: #000; border-color: var(--blue); font-weight: 600; }
+  .log-count { margin-left: auto; color: var(--muted); font-size: 11px; }
+
+  /* ── Table ── */
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { color: var(--muted); text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .8px; }
+  td { padding: 6px 10px; border-bottom: 1px solid #1a1f28; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: var(--card2); }
+
+  /* ── Chart ── */
+  .chart-wrap { position: relative; height: 280px; }
+  .chart-wrap canvas { width: 100% !important; }
+
+  /* ── Settings ── */
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+  .setting-group { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .setting-group-title { font-size: 10px; color: var(--blue); text-transform: uppercase; letter-spacing: 1px; font-weight: 700; margin-bottom: 10px; }
+  .setting-item { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-bottom: 1px solid #1e2530; }
+  .setting-item:last-child { border-bottom: none; }
+  .setting-key { color: var(--muted); font-size: 11px; }
+  .setting-val { color: var(--text); font-weight: 600; font-size: 12px; font-family: 'Courier New', monospace; }
+
+  /* ── Misc ── */
+  .empty-state { text-align: center; padding: 40px; color: var(--muted); }
+  .empty-state .icon { font-size: 36px; margin-bottom: 10px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 20px; font-size: 10px; font-weight: 600; }
+  .divider { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+  .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--text); }
+</style>
+</head>
+<body>
+
+<!-- ══════════════════ HEADER ══════════════════ -->
+<div class="header">
+  <div class="status-dot" id="statusDot"></div>
+  <h1>🤖 Bot v8.3</h1>
+  <span class="pid-badge" id="pidLabel">Остановлен</span>
+  <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
+    <span id="uptime-badge" style="font-size:11px;color:var(--muted);"></span>
+    <button class="btn btn-green" id="btnStart" onclick="startBot()">▶ Пуск</button>
+    <button class="btn btn-red"   id="btnStop"  onclick="stopBot()" disabled>⏹ Стоп</button>
+    <button class="btn btn-ghost" onclick="refreshAll()">↺ Обновить</button>
+  </div>
+</div>
+
+<!-- ══════════════════ TAB NAV ══════════════════ -->
+<div class="tab-nav">
+  <button class="tab-btn active" onclick="switchTab('dashboard', this)">🏠 Dashboard</button>
+  <button class="tab-btn" onclick="switchTab('positions', this)">📋 Позиции <span id="pos-count-badge" style="margin-left:4px;background:var(--border);border-radius:20px;padding:1px 7px;font-size:10px;">0</span></button>
+  <button class="tab-btn" onclick="switchTab('stats', this)">📊 Статистика</button>
+  <button class="tab-btn" onclick="switchTab('log', this)">📟 Лог <span id="log-new-badge" style="margin-left:4px;background:var(--red);border-radius:20px;padding:1px 6px;font-size:10px;display:none;">●</span></button>
+  <button class="tab-btn" onclick="switchTab('settings', this)">⚙️ Настройки</button>
+</div>
+
+<!-- ══════════════════ DASHBOARD ══════════════════ -->
+<div class="tab-pane active" id="tab-dashboard">
+<div class="page-pad">
+
+  <!-- KPI row -->
+  <div class="grid-4">
+    <div class="kpi-card">
+      <div class="kpi-label">Всего сделок</div>
+      <div class="kpi-value val-blue" id="kpi-total">—</div>
+      <div class="kpi-sub" id="kpi-wl">— W / — L</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Winrate</div>
+      <div class="kpi-value" id="kpi-wr">—</div>
+      <div class="kpi-sub">Порог прибыли: 50%</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Total PnL (USDT)</div>
+      <div class="kpi-value" id="kpi-pnl">—</div>
+      <div class="kpi-sub" id="kpi-rr">R:R —</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Открытых позиций</div>
+      <div class="kpi-value val-purple" id="kpi-pos">—</div>
+      <div class="kpi-sub" id="kpi-pos-syms" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+    </div>
+  </div>
+
+  <!-- Equity chart -->
+  <div class="card">
+    <div class="section-header">
+      <span class="section-title">📈 Equity Curve</span>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-ghost" style="font-size:11px;" onclick="loadEquityChart(20)">20</button>
+        <button class="btn btn-ghost" style="font-size:11px;" onclick="loadEquityChart(60)">60</button>
+        <button class="btn btn-ghost" style="font-size:11px;" onclick="loadEquityChart(0)">Все</button>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="equityChart"></canvas>
+    </div>
+  </div>
+
+</div>
+</div>
+
+<!-- ══════════════════ POSITIONS ══════════════════ -->
+<div class="tab-pane" id="tab-positions">
+<div class="page-pad">
+  <div class="section-header">
+    <span class="section-title">Открытые позиции</span>
+    <button class="btn btn-ghost" style="font-size:11px;" onclick="fetch('/api/positions').then(r=>r.json()).then(renderPositionsTab)">↺ Обновить</button>
+  </div>
+  <div id="pos-tab-content">
+    <div class="empty-state"><div class="icon">📭</div>Нет открытых позиций</div>
+  </div>
+</div>
+</div>
+
+<!-- ══════════════════ STATISTICS ══════════════════ -->
+<div class="tab-pane" id="tab-stats">
+<div class="page-pad">
+
+  <div class="grid-2" style="margin-bottom:14px;">
+    <!-- Основные метрики -->
+    <div class="card">
+      <div class="card-title">Основные метрики</div>
+      <div class="stat-row"><span class="stat-label">Всего сделок</span><span id="st-total" class="val-blue">—</span></div>
+      <div class="stat-row"><span class="stat-label">WIN / LOSS</span><span id="st-wl">—</span></div>
+      <div class="stat-row"><span class="stat-label">Winrate</span><span id="st-wr">—</span></div>
+      <div class="stat-row"><span class="stat-label">Risk/Reward</span><span id="st-rr">—</span></div>
+      <div class="stat-row"><span class="stat-label">Avg WIN</span><span id="st-avgw" class="val-green">—</span></div>
+      <div class="stat-row"><span class="stat-label">Avg LOSS</span><span id="st-avgl" class="val-red">—</span></div>
+      <div class="stat-row"><span class="stat-label">Total PnL</span><span id="st-pnl">—</span></div>
+    </div>
+
+    <!-- Mini equity sparkline -->
+    <div class="card">
+      <div class="card-title">Equity (последние 20 сделок)</div>
+      <div class="chart-wrap" style="height:160px;margin-bottom:12px;">
+        <canvas id="sparkChart"></canvas>
+      </div>
+      <hr class="divider">
+      <div class="card-title">Распределение WIN/LOSS</div>
+      <div style="display:flex;align-items:center;gap:8px;margin-top:4px;">
+        <div style="flex:1;">
+          <div style="height:8px;border-radius:4px;background:var(--border);overflow:hidden;">
+            <div id="wr-bar" style="height:100%;background:var(--green);border-radius:4px;width:0%;transition:width .5s;"></div>
+          </div>
+        </div>
+        <span id="wr-bar-label" style="font-size:11px;color:var(--muted);white-space:nowrap;">0% / 0%</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Symbol table -->
+  <div class="card">
+    <div class="card-title">🏆 Статистика по символам (топ 10)</div>
+    <table>
+      <thead><tr><th>#</th><th>Symbol</th><th>Trades</th><th>WR%</th><th>Avg WIN</th><th>Avg LOSS</th><th>PnL</th></tr></thead>
+      <tbody id="sym-table"></tbody>
+    </table>
+  </div>
+
+</div>
+</div>
+
+<!-- ══════════════════ LOG ══════════════════ -->
+<div class="tab-pane" id="tab-log">
+<div class="page-pad log-wrap">
+  <div class="log-toolbar">
+    <button class="log-filter-btn active" onclick="setLogFilter('all', this)">Все</button>
+    <button class="log-filter-btn" onclick="setLogFilter('open', this)">🟢 OPEN</button>
+    <button class="log-filter-btn" onclick="setLogFilter('close', this)">🔴 CLOSE</button>
+    <button class="log-filter-btn" onclick="setLogFilter('error', this)">❌ ERROR</button>
+    <button class="log-filter-btn" onclick="setLogFilter('warn', this)">⚠️ WARN</button>
+    <label style="color:var(--muted);font-size:11px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+      <input type="checkbox" id="autoScroll" checked> Авто-скролл
+    </label>
+    <span class="log-count" id="logCount">0 строк</span>
+    <button class="btn btn-ghost" style="font-size:11px;" onclick="clearLog()">🗑 Очистить</button>
+  </div>
+  <div class="log-box" id="logBox"></div>
+</div>
+</div>
+
+<!-- ══════════════════ SETTINGS ══════════════════ -->
+<div class="tab-pane" id="tab-settings">
+<div class="page-pad">
+  <div class="section-header">
+    <span class="section-title">Конфигурация бота</span>
+    <span style="font-size:11px;color:var(--muted);">Только чтение · из .env и defaults</span>
+  </div>
+  <div class="settings-grid" id="settingsGrid">
+    <div class="empty-state"><div class="icon">⚙️</div>Загрузка...</div>
+  </div>
+</div>
+</div>
+
+<!-- ══════════════════ SCRIPTS ══════════════════ -->
+<script>
+const socket = io();
+let running = false;
+let startTime = null;
+let equityChartInst = null;
+let sparkChartInst  = null;
+let logFilter = 'all';
+let logLineCount = 0;
+let logNewCount  = 0;
+let activeTab = 'dashboard';
+
+// ── Tab switching ──
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  activeTab = name;
+  if (name === 'log') {
+    logNewCount = 0;
+    document.getElementById('log-new-badge').style.display = 'none';
+    if (document.getElementById('autoScroll').checked) {
+      const box = document.getElementById('logBox');
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+  if (name === 'settings') loadSettings();
+  if (name === 'positions') fetch('/api/positions').then(r=>r.json()).then(renderPositionsTab);
+}
+
+// ── WebSocket ──
+socket.on('log_line', (data) => {
+  appendLog(data.line);
+  if (activeTab !== 'log') {
+    logNewCount++;
+    const badge = document.getElementById('log-new-badge');
+    badge.style.display = 'inline';
+  }
+});
+socket.on('bot_status', (data) => {
+  setRunning(data.running, data.pid);
+});
+
+// ── Log ──
+function getLogClass(line) {
+  if (line.includes('ERROR') || line.includes('❌') || line.includes('FATAL')) return 'l-error';
+  if (line.includes('🚫') || line.includes('BLOCK')) return 'l-block';
+  if (line.includes('WARNING') || line.includes('⚠️')) return 'l-warn';
+  if (line.includes('OPEN') || line.includes('🟢') || line.includes('LONG') || line.includes('SHORT')) return 'l-open';
+  if (line.includes('CLOSED') || line.includes('🔴') || line.includes('CLOSE')) return 'l-close';
+  if (line.includes('SCORE') || line.includes('conf=')) return 'l-score';
+  return 'l-info';
+}
+
+function matchesFilter(cls) {
+  if (logFilter === 'all') return true;
+  return cls === 'l-' + logFilter;
+}
+
+function appendLog(line) {
+  const box = document.getElementById('logBox');
+  const cls = getLogClass(line);
+  const div = document.createElement('div');
+  div.className = cls;
+  div.textContent = line;
+  div.dataset.cls = cls;
+  div.style.display = matchesFilter(cls) ? '' : 'none';
+  box.appendChild(div);
+  logLineCount++;
+  document.getElementById('logCount').textContent = logLineCount + ' строк';
+  if (document.getElementById('autoScroll').checked && activeTab === 'log') {
+    box.scrollTop = box.scrollHeight;
+  }
+  while (box.children.length > 800) box.removeChild(box.firstChild);
+}
+
+function clearLog() {
+  document.getElementById('logBox').innerHTML = '';
+  logLineCount = 0;
+  document.getElementById('logCount').textContent = '0 строк';
+}
+
+function setLogFilter(f, btn) {
+  logFilter = f;
+  document.querySelectorAll('.log-filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  const box = document.getElementById('logBox');
+  Array.from(box.children).forEach(div => {
+    div.style.display = matchesFilter(div.dataset.cls) ? '' : 'none';
+  });
+}
+
+// ── Bot control ──
+function startBot() {
+  fetch('/api/start', {method:'POST'}).then(r=>r.json()).then(d=>{
+    setRunning(d.running, d.pid);
+    if (d.running) startTime = Date.now();
+    refreshAll();
+  });
+}
+
+function stopBot() {
+  if (!confirm('Остановить бота?')) return;
+  fetch('/api/stop', {method:'POST'}).then(r=>r.json()).then(d=>{
+    setRunning(d.running, 0);
+    startTime = null;
+  });
+}
+
+function setRunning(isRunning, pid) {
+  running = isRunning;
+  document.getElementById('statusDot').className = 'status-dot' + (isRunning ? ' running' : '');
+  document.getElementById('pidLabel').textContent = isRunning ? 'PID ' + pid : 'Остановлен';
+  document.getElementById('btnStart').disabled = isRunning;
+  document.getElementById('btnStop').disabled  = !isRunning;
+  if (isRunning && !startTime) startTime = Date.now();
+  if (!isRunning) startTime = null;
+}
+
+// ── Uptime ticker ──
+setInterval(() => {
+  const el = document.getElementById('uptime-badge');
+  if (startTime && running) {
+    const s = Math.floor((Date.now() - startTime) / 1000);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    el.textContent = 'Uptime ' + String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(ss).padStart(2,'0');
+  } else {
+    el.textContent = '';
+  }
+}, 1000);
+
+// ── Data refresh ──
+function refreshAll() {
+  fetch('/api/stats').then(r=>r.json()).then(updateStats);
+  fetch('/api/positions').then(r=>r.json()).then(updatePositionsMini);
+  fetch('/api/status').then(r=>r.json()).then(d => setRunning(d.running, d.pid));
+  loadEquityChart(60);
+}
+
+// ── Stats ──
+function updateStats(s) {
+  // KPI dashboard
+  document.getElementById('kpi-total').textContent = s.total;
+  document.getElementById('kpi-wl').textContent = s.wins + ' W / ' + s.losses + ' L';
+  const wrEl = document.getElementById('kpi-wr');
+  wrEl.textContent = s.winrate + '%';
+  wrEl.className = 'kpi-value ' + (s.winrate >= 50 ? 'val-green' : s.winrate >= 40 ? 'val-yellow' : 'val-red');
+  const pnlEl = document.getElementById('kpi-pnl');
+  pnlEl.textContent = (s.total_pnl >= 0 ? '+' : '') + s.total_pnl;
+  pnlEl.className = 'kpi-value ' + (s.total_pnl >= 0 ? 'val-green' : 'val-red');
+  document.getElementById('kpi-rr').textContent = 'R:R = ' + s.rr + ':1';
+
+  // Stats tab
+  document.getElementById('st-total').textContent = s.total;
+  document.getElementById('st-wl').innerHTML =
+    '<span class="val-green">' + s.wins + 'W</span> / <span class="val-red">' + s.losses + 'L</span>';
+  const stWr = document.getElementById('st-wr');
+  stWr.textContent = s.winrate + '%';
+  stWr.className = s.winrate >= 50 ? 'val-green' : s.winrate >= 40 ? 'val-yellow' : 'val-red';
+  const stRr = document.getElementById('st-rr');
+  stRr.textContent = s.rr + ':1';
+  stRr.className = s.rr >= 2 ? 'val-green' : s.rr >= 1.5 ? 'val-yellow' : 'val-red';
+  document.getElementById('st-avgw').textContent = '+' + s.avg_win;
+  document.getElementById('st-avgl').textContent = s.avg_loss;
+  const stPnl = document.getElementById('st-pnl');
+  stPnl.textContent = (s.total_pnl >= 0 ? '+' : '') + s.total_pnl;
+  stPnl.className = s.total_pnl >= 0 ? 'val-green' : 'val-red';
+
+  // WR bar
+  document.getElementById('wr-bar').style.width = Math.min(100, s.winrate) + '%';
+  document.getElementById('wr-bar-label').textContent = s.winrate + '% W / ' + (100 - s.winrate) + '% L';
+
+  // Spark chart (last 20)
+  const curve = s.equity_curve || [];
+  renderSparkChart(curve);
+
+  // Symbol table
+  const tbody = document.getElementById('sym-table');
+  tbody.innerHTML = '';
+  (s.sym_table || []).forEach((r, i) => {
+    const tr = document.createElement('tr');
+    const wr_c = r.wr >= 50 ? 'val-green' : r.wr >= 40 ? 'val-yellow' : 'val-red';
+    const pnl_c = r.pnl >= 0 ? 'val-green' : 'val-red';
+    tr.innerHTML = '<td class="text-muted">' + (i+1) + '</td><td><b>' + r.symbol + '</b></td><td>' + r.trades + '</td>'
+      + '<td class="' + wr_c + '">' + r.wr + '%</td>'
+      + '<td class="val-green">+' + (r.avg_win||0).toFixed(4) + '</td>'
+      + '<td class="val-red">'  + (r.avg_loss||0).toFixed(4) + '</td>'
+      + '<td class="' + pnl_c + '">' + (r.pnl >= 0 ? '+' : '') + r.pnl + '</td>';
+    tbody.appendChild(tr);
+  });
+}
+
+// ── Equity chart (full) ──
+function loadEquityChart(limit) {
+  fetch('/api/equity').then(r=>r.json()).then(rows => {
+    const data = limit > 0 ? rows.slice(-limit) : rows;
+    const labels = data.map((r, i) => {
+      if (r.ts) {
+        const d = new Date(r.ts * 1000);
+        return d.getMonth()+1 + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+      }
+      return '#' + (i + 1);
+    });
+    const values = data.map(r => parseFloat(r.equity || r.value || r.pnl || 0));
+    if (!equityChartInst) {
+      const ctx = document.getElementById('equityChart').getContext('2d');
+      equityChartInst = new Chart(ctx, buildLineChartConfig(labels, values, 'Equity USDT'));
+    } else {
+      equityChartInst.data.labels = labels;
+      equityChartInst.data.datasets[0].data = values;
+      equityChartInst.update('none');
+    }
+  });
+}
+
+// ── Spark chart (last 20 trades PnL cumulative) ──
+function renderSparkChart(curve) {
+  if (!sparkChartInst) {
+    const ctx = document.getElementById('sparkChart').getContext('2d');
+    sparkChartInst = new Chart(ctx, buildLineChartConfig(
+      curve.map((_, i) => '#' + (i + 1)), curve, 'PnL', true
+    ));
+  } else {
+    sparkChartInst.data.labels = curve.map((_, i) => '#' + (i + 1));
+    sparkChartInst.data.datasets[0].data = curve;
+    sparkChartInst.update('none');
+  }
+}
+
+function buildLineChartConfig(labels, values, label, mini) {
+  const last = values[values.length - 1] || 0;
+  const color = last >= 0 ? '#3fb950' : '#f85149';
+  return {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [{
+        label,
+        data: values,
+        borderColor: color,
+        backgroundColor: color + '18',
+        borderWidth: 2,
+        pointRadius: mini ? 0 : 2,
+        pointHoverRadius: 4,
+        fill: true,
+        tension: 0.3,
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          mode: 'index', intersect: false,
+          backgroundColor: '#161b22',
+          borderColor: '#30363d', borderWidth: 1,
+          titleColor: '#8b949e', bodyColor: '#c9d1d9',
+          callbacks: {
+            label: ctx => ' ' + (ctx.parsed.y >= 0 ? '+' : '') + ctx.parsed.y.toFixed(4) + ' USDT'
+          }
+        }
+      },
+      scales: {
+        x: {
+          display: !mini,
+          ticks: { color: '#8b949e', maxTicksLimit: 8, font: { size: 10 } },
+          grid: { color: '#1e2530' }
+        },
+        y: {
+          display: !mini,
+          ticks: { color: '#8b949e', font: { size: 10 } },
+          grid: { color: '#1e2530' }
+        }
+      }
+    }
+  };
+}
+
+// ── Positions mini (dashboard KPI) ──
+function updatePositionsMini(positions) {
+  const keys = Object.keys(positions);
+  document.getElementById('kpi-pos').textContent = keys.length;
+  document.getElementById('kpi-pos-syms').textContent = keys.map(k => k.split('/')[0]).join(', ') || 'Нет позиций';
+  document.getElementById('pos-count-badge').textContent = keys.length;
+  if (activeTab === 'positions') renderPositionsTab(positions);
+}
+
+// ── Positions detailed tab ──
+function renderPositionsTab(positions) {
+  const el = document.getElementById('pos-tab-content');
+  const keys = Object.keys(positions);
+  if (keys.length === 0) {
+    el.innerHTML = '<div class="empty-state"><div class="icon">📭</div>Нет открытых позиций</div>';
+    return;
+  }
+  el.innerHTML = '<div class="pos-grid" id="posGrid"></div>';
+  const grid = document.getElementById('posGrid');
+  keys.forEach(sym => {
+    const p = positions[sym];
+    const isLong = p.side === 'LONG';
+    const heldSec = p.open_time ? Math.floor(Date.now()/1000 - p.open_time) : 0;
+    const heldStr = heldSec >= 3600
+      ? Math.floor(heldSec/3600) + 'h ' + Math.floor((heldSec%3600)/60) + 'm'
+      : Math.floor(heldSec/60) + 'm ' + (heldSec%60) + 's';
+    const entry  = parseFloat(p.entry_price || 0);
+    const sl     = parseFloat(p.sl   || 0);
+    const tp     = parseFloat(p.tp   || 0);
+    const conf   = parseFloat(p.confidence || 0);
+    const lev    = p.leverage || '?';
+    const size   = parseFloat(p.size_usd || p.amount || 0);
+    const regime = p.regime || '—';
+    const score  = parseFloat(p.score || 0);
+
+    // dist to SL / TP
+    const distSL = entry > 0 ? Math.abs((sl - entry) / entry * 100).toFixed(2) : '—';
+    const distTP = entry > 0 ? Math.abs((tp - entry) / entry * 100).toFixed(2) : '—';
+    const openDt = p.open_time ? new Date(p.open_time * 1000).toLocaleString('ru') : '—';
+
+    const card = document.createElement('div');
+    card.className = 'pos-card ' + (isLong ? 'long-card' : 'short-card');
+    card.innerHTML = `
+      <div class="pos-header">
+        <span class="pos-sym">${sym.split('/')[0]}<span style="font-size:11px;color:var(--muted);font-weight:400;">/USDT</span></span>
+        <span class="pos-badge ${isLong ? 'long' : 'short'}">${isLong ? '▲ LONG' : '▼ SHORT'}</span>
+      </div>
+      <div class="pos-fields">
+        <div class="pos-field">
+          <div class="pos-field-label">Entry</div>
+          <div class="pos-field-value" style="color:var(--text)">${entry.toFixed(4)}</div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Leverage</div>
+          <div class="pos-field-value val-yellow">${lev}×</div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Stop Loss</div>
+          <div class="pos-field-value val-red">${sl.toFixed(4)} <span style="font-size:10px;font-weight:400;color:var(--muted)">−${distSL}%</span></div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Take Profit</div>
+          <div class="pos-field-value val-green">${tp.toFixed(4)} <span style="font-size:10px;font-weight:400;color:var(--muted)">+${distTP}%</span></div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Confidence</div>
+          <div class="pos-field-value val-blue">${conf.toFixed(3)}</div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">ML Score</div>
+          <div class="pos-field-value val-purple">${score.toFixed(3)}</div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Размер (USD)</div>
+          <div class="pos-field-value" style="color:var(--text)">$${size.toFixed(2)}</div>
+        </div>
+        <div class="pos-field">
+          <div class="pos-field-label">Режим рынка</div>
+          <div class="pos-field-value" style="color:var(--purple)">${regime}</div>
+        </div>
+      </div>
+      <div class="pos-footer">
+        <span>⏱ ${heldStr}</span>
+        <span>Открыта: ${openDt}</span>
+      </div>`;
+    grid.appendChild(card);
+  });
+}
+
+// ── Settings ──
+function loadSettings() {
+  fetch('/api/settings').then(r=>r.json()).then(cfg => {
+    const grid = document.getElementById('settingsGrid');
+    grid.innerHTML = '';
+    cfg.forEach(group => {
+      const g = document.createElement('div');
+      g.className = 'setting-group';
+      g.innerHTML = '<div class="setting-group-title">' + group.title + '</div>'
+        + group.items.map(item =>
+          '<div class="setting-item">'
+          + '<span class="setting-key">' + item.key + '</span>'
+          + '<span class="setting-val">' + item.value + '</span>'
+          + '</div>'
+        ).join('');
+      grid.appendChild(g);
+    });
+  });
+}
+
+// ── Auto-refresh every 15s ──
+setInterval(refreshAll, 15000);
+
+// ── Init ──
+refreshAll();
+fetch('/api/log').then(r=>r.json()).then(d => {
+  d.lines.forEach(appendLog);
+  const box = document.getElementById('logBox');
+  box.scrollTop = box.scrollHeight;
+});
+</script>
+</body>
+</html>
+"""
+
+
+# ==================== API ROUTES ====================
+
+@app.route("/")
+def index():
+    return render_template_string(HTML)
+
+
+@app.route("/api/status")
+def api_status():
+    return jsonify({"running": bot_is_running(), "pid": get_bot_pid()})
+
+
+@app.route("/api/start", methods=["POST"])
+def api_start():
+    global bot_process
+    if bot_is_running():
+        return jsonify({"running": True, "pid": get_bot_pid()})
+    try:
+      bot_dir = Path(__file__).parent
+      bot_process = subprocess.Popen(
+        ["python3", "-u", BOT_SCRIPT],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+        cwd=str(bot_dir),
+      )
+      socketio.emit("bot_status", {"running": True, "pid": bot_process.pid})
+      return jsonify({"running": True, "pid": bot_process.pid})
+    except Exception as e:
+      return jsonify({"running": False, "error": str(e)}), 500
+
+
+@app.route("/api/stop", methods=["POST"])
+def api_stop():
+    global bot_process
+    if bot_process and bot_process.poll() is None:
+        bot_process.send_signal(signal.SIGTERM)
+        try:
+            bot_process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            bot_process.kill()
+    bot_process = None
+    socketio.emit("bot_status", {"running": False, "pid": 0})
+    return jsonify({"running": False})
+
+
+@app.route("/api/stats")
+def api_stats():
+    return jsonify(read_stats())
+
+
+@app.route("/api/positions")
+def api_positions():
+    return jsonify(read_positions())
+
+
+@app.route("/api/log")
+def api_log():
+    with log_lock:
+        return jsonify({"lines": list(log_buffer)})
+
+
+@app.route("/api/equity")
+def api_equity():
+    return jsonify(read_equity_log())
+
+
+@app.route("/api/settings")
+def api_settings():
+    """Return bot configuration grouped for the Settings tab."""
+    def env(key, default=""):
+        return os.getenv(key, default)
+
+    cfg = [
+        {
+            "title": "Торговля",
+            "items": [
+                {"key": "TRAINING_MODE",      "value": env("TRAINING_MODE", "0")},
+                {"key": "TRADE_USD_MIN",      "value": env("TRADE_USD_MIN", "10") + " USDT"},
+                {"key": "TRADE_USD_MAX",      "value": env("TRADE_USD_MAX", "50") + " USDT"},
+                {"key": "BTC_TRADE_USD",      "value": env("BTC_TRADE_USD", "50") + " USDT"},
+                {"key": "BTC_LEVERAGE",       "value": env("BTC_LEVERAGE", "5") + "x"},
+                {"key": "MAX_OPEN_POSITIONS", "value": "6"},
+                {"key": "MAX_POSITION_HOURS", "value": "8h"},
+                {"key": "TIMEFRAME",          "value": "5m"},
+                {"key": "TIMEFRAME_HTF",      "value": "15m"},
+            ],
+        },
+        {
+            "title": "Сигнал / ML",
+            "items": [
+                {"key": "SIGNAL_THRESHOLD",   "value": env("SIGNAL_THRESHOLD", "0.20")},
+                {"key": "RSI_SHORT",          "value": env("RSI_SHORT", "52")},
+                {"key": "ML_MIN_SCORE",       "value": "0.55"},
+                {"key": "ML_UPDATE_INTERVAL", "value": "30 min"},
+                {"key": "RVOL_MIN",           "value": env("RVOL_MIN", "0.5")},
+                {"key": "KELLY_FRACTION",     "value": "0.25"},
+                {"key": "COOLDOWN_SECONDS",   "value": env("COOLDOWN_SECONDS", "300") + "s"},
+            ],
+        },
+        {
+            "title": "Risk Management",
+            "items": [
+                {"key": "ATR_SL_MULT",         "value": "1.8"},
+                {"key": "ATR_TP_MULT",         "value": "4.0"},
+                {"key": "ATR_TRAIL_TRIGGER",   "value": "1.5"},
+                {"key": "PARTIAL_CLOSE_PCT",   "value": "50%"},
+                {"key": "MAX_DRAWDOWN_PCT",    "value": "20%"},
+                {"key": "MAX_SAME_DIRECTION",  "value": "4"},
+            ],
+        },
+        {
+            "title": "Биржа / API",
+            "items": [
+                {"key": "EXCHANGE",            "value": env("EXCHANGE", "binance")},
+                {"key": "API_KEY",             "value": (env("BINANCE_API_KEY") or env("API_KEY", ""))[:6] + "…" if (env("BINANCE_API_KEY") or env("API_KEY")) else "не задан"},
+                {"key": "TESTNET",             "value": env("TESTNET", "0")},
+            ],
+        },
+        {
+            "title": "AI / Ollama",
+            "items": [
+                {"key": "OLLAMA_MODEL",        "value": env("OLLAMA_MODEL", "llama3.2:3b")},
+                {"key": "OLLAMA_URL",          "value": env("OLLAMA_URL", "http://localhost:11434/api/chat")},
+                {"key": "AI_REGIME_INTERVAL",  "value": "15 min"},
+            ],
+        },
+        {
+            "title": "Dashboard",
+            "items": [
+                {"key": "WEBUI_PORT",   "value": env("WEBUI_PORT", "5000")},
+                {"key": "WEBUI_HOST",   "value": env("WEBUI_HOST", "0.0.0.0")},
+                {"key": "BOT_SCRIPT",   "value": BOT_SCRIPT},
+            ],
+        },
+    ]
+    return jsonify(cfg)
+
+
+# ==================== BACKGROUND STATUS PING ====================
+def status_ping():
+    while True:
+        socketio.emit("bot_status", {"running": bot_is_running(), "pid": get_bot_pid()})
+        time.sleep(5)
+
+
+threading.Thread(target=status_ping, daemon=True).start()
+
+
+# ==================== ENTRY POINT ====================
+if __name__ == "__main__":
+    print(f"🌐 Dashboard: http://localhost:{PORT}")
+    socketio.run(app, host=HOST, port=PORT, debug=False)

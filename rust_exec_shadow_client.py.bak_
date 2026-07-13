@@ -1,0 +1,122 @@
+import asyncio
+import os
+import sys
+import time
+from typing import Any, Dict, Optional
+
+_WARNED: set[str] = set()
+
+
+def _warn_once(logger, key: str, msg: str) -> None:
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    try:
+        logger.warning(msg)
+    except Exception:
+        pass
+
+
+def _load_grpc_stubs(logger):
+    # Try explicit path first, then common candidates.
+    candidates = []
+    env_dir = os.getenv("RUST_EXEC_PY_PROTO_DIR", "").strip()
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.extend(
+        [
+            "/home/ubuntu/bot/rust_exec_service/python_gen",
+            "/home/ubuntu/bot/rust_exec_service",
+            "/home/ubuntu/bot",
+        ]
+    )
+    for p in candidates:
+        if p and p not in sys.path and os.path.isdir(p):
+            sys.path.insert(0, p)
+
+    try:
+        import execution_pb2  # type: ignore
+        import execution_pb2_grpc  # type: ignore
+        return execution_pb2, execution_pb2_grpc
+    except Exception:
+        _warn_once(
+            logger,
+            "rust_exec_stubs_missing",
+            "Rust shadow disabled: execution_pb2/execution_pb2_grpc not found. Generate Python stubs from proto first.",
+        )
+        return None, None
+
+
+def _sync_execute_order(
+    req: Dict[str, Any],
+    addr: str,
+    timeout_sec: float,
+    logger,
+) -> Optional[Dict[str, Any]]:
+    try:
+        import grpc  # type: ignore
+    except Exception:
+        _warn_once(
+            logger,
+            "rust_exec_grpc_missing",
+            "Rust shadow disabled: grpcio not installed (pip install grpcio grpcio-tools).",
+        )
+        return None
+
+    execution_pb2, execution_pb2_grpc = _load_grpc_stubs(logger)
+    if not execution_pb2 or not execution_pb2_grpc:
+        return None
+
+    channel = grpc.insecure_channel(addr)
+    try:
+        stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+        request = execution_pb2.ExecuteOrderRequest(
+            idempotency_key=str(req.get("idempotency_key") or ""),
+            symbol=str(req.get("symbol") or ""),
+            side=str(req.get("side") or ""),
+            qty=float(req.get("qty") or 0.0),
+            order_type=str(req.get("order_type") or "MARKET"),
+            price=float(req.get("price") or 0.0),
+            stop_loss=float(req.get("stop_loss") or 0.0),
+            take_profit=float(req.get("take_profit") or 0.0),
+            client_order_id=str(req.get("client_order_id") or ""),
+            meta={k: str(v) for k, v in (req.get("meta") or {}).items()},
+        )
+        resp = stub.ExecuteOrder(request, timeout=timeout_sec)
+        return {
+            "accepted": bool(resp.accepted),
+            "status": str(resp.status),
+            "exchange_order_id": str(resp.exchange_order_id),
+            "message": str(resp.message),
+        }
+    except Exception as e:
+        logger.error(f"Rust shadow gRPC call failed: {e}")
+        return None
+    finally:
+        channel.close()
+
+
+async def rust_exec_shadow_execute(
+    req: Dict[str, Any],
+    *,
+    addr: str,
+    timeout_sec: float,
+    logger,
+) -> Optional[Dict[str, Any]]:
+    t0 = time.time()
+    result = await asyncio.to_thread(_sync_execute_order, req, addr, timeout_sec, logger)
+    if result is not None:
+        try:
+            logger.info(
+                "🦀 SHADOW_EXEC %s %s qty=%.6f accepted=%s status=%s oid=%s %.1fms",
+                req.get("symbol", "?"),
+                req.get("side", "?"),
+                float(req.get("qty") or 0.0),
+                result.get("accepted"),
+                result.get("status"),
+                result.get("exchange_order_id", ""),
+                (time.time() - t0) * 1000.0,
+            )
+        except Exception:
+            pass
+    return result

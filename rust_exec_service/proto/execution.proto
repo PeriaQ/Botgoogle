@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package exec.v1;
+
+service ExecutionService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc ExecuteOrder(ExecuteOrderRequest) returns (ExecuteOrderResponse);
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ok = 1;
+  string version = 2;
+}
+
+message ExecuteOrderRequest {
+  string idempotency_key = 1;
+  string symbol = 2;
+  string side = 3;
+  double qty = 4;
+  string order_type = 5;
+  double price = 6;
+  double stop_loss = 7;
+  double take_profit = 8;
+  string client_order_id = 9;
+  map<string, string> meta = 10;
+}
+
+message ExecuteOrderResponse {
+  bool accepted = 1;
+  string status = 2;
+  string exchange_order_id = 3;
+  string message = 4;
+}
+
+message CancelOrderRequest {
+  string symbol = 1;
+  string exchange_order_id = 2;
+  string reason = 3;
+}
+
+message CancelOrderResponse {
+  bool accepted = 1;
+  string status = 2;
+  string message = 3;
+}

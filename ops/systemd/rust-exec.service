@@ -1,0 +1,19 @@
+[Unit]
+Description=AMR Rust Shadow Execution Sidecar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/bot/rust_exec_service
+Environment=EXEC_GRPC_ADDR=127.0.0.1:50051
+Environment=RUST_LOG=info
+ExecStart=/root/bot/rust_exec_service/target/release/rust_exec_service
+Restart=always
+RestartSec=10
+StandardOutput=append:/root/bot/rust_exec.log
+StandardError=append:/root/bot/rust_exec.log
+
+[Install]
+WantedBy=multi-user.target
+

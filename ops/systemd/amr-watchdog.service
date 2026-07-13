@@ -1,0 +1,19 @@
+[Unit]
+Description=AMR Production Watchdog
+After=network-online.target amr-bot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/bot
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/bin/sleep 90
+ExecStart=/root/bot/venv/bin/python -u /root/bot/production_watchdog.py
+Restart=always
+RestartSec=15
+StandardOutput=append:/root/bot/production_watchdog.log
+StandardError=append:/root/bot/production_watchdog.log
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,0 +1,1 @@
+import json, time; d=json.load(open("positions_state.json")); print(type(d["SOL/USDT:USDT"]["open_time"]), d["SOL/USDT:USDT"]["expires_at"]); print(time.time())

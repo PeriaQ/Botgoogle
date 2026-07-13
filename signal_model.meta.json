@@ -1,0 +1,30 @@
+{
+  "feature_cols": [
+    "rsi",
+    "rsi_htf",
+    "rsi_prev",
+    "rsi_delta",
+    "rvol",
+    "atr_norm",
+    "atr_zscore",
+    "macd_sign",
+    "ob_imbalance",
+    "tick_delta",
+    "funding",
+    "confidence",
+    "above_vwap",
+    "trend_enc",
+    "side_enc",
+    "aggression",
+    "candle_count",
+    "htf_candle_count",
+    "hour_sin",
+    "hour_cos",
+    "dow_sin",
+    "dow_cos",
+    "local_regime_enc"
+  ],
+  "threshold": 0.55,
+  "train_size": 85,
+  "test_auc": 0.4751
+}

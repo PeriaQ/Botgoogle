@@ -1,0 +1,19 @@
+{
+  "feature_cols": [
+    "rsi",
+    "rsi_htf",
+    "rvol",
+    "atr_norm",
+    "macd_sign",
+    "ob_imbalance",
+    "tick_delta",
+    "funding",
+    "confidence",
+    "above_vwap",
+    "trend_enc",
+    "side_enc"
+  ],
+  "threshold": 0.55,
+  "train_size": 331,
+  "test_auc": 0.5213
+}

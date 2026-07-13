@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""
+SMC Trading Bot — Smart Money Concepts поверх v8.3
+====================================================
+Импортирует всю инфраструктуру из trading_bot_v8_3 и переопределяет
+логику сигналов на чистый SMC:
+
+  • Market Structure — HH/HL/LH/LL → определяет тренд
+  • BOS / ChoCh     — Break of Structure / Change of Character → сигнал
+  • Order Blocks    — последняя up/down-свеча перед импульсным движением
+  • Fair Value Gaps — трёхсвечные имбалансы
+  • Liquidity Sweep — захват EQH/EQL с разворотом
+  • Premium/Discount — вход только в скидочной/премиальной зоне
+
+Claude AI валидация сохраняется с обновлённым SMC-промптом.
+"""
+
+# ── импортируем всю базу ──────────────────────────────────────────────────
+# Этот модуль должен запускаться напрямую; при запуске он переопределяет
+# функции сигналов из v8.3 до вызова main().
+import importlib, sys, types, os
+
+# Подгружаем v8.3 как модуль-основу
+_base_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_bot_v8_3.py")
+_spec = importlib.util.spec_from_file_location("trading_bot_v8_3", _base_path)
+_base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_base)
+
+# Экспортируем все имена базового модуля в наш namespace
+# (чтобы при запуске __main__ все глобалы были доступны)
+globals().update({k: v for k, v in vars(_base).items() if not k.startswith("__")})
+
+import numpy as np
+import logging
+from typing import Tuple, List, Dict, Optional
+import asyncio, time, json
+
+logger = logging.getLogger("bot")
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  SYMBOL & SIZING OVERRIDES
+# ═══════════════════════════════════════════════════════════════════════════
+
+_SMC_SYMBOLS = [
+    "BNB/USDT:USDT",
+    "TON/USDT:USDT",
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "XRP/USDT:USDT",
+    "SOL/USDT:USDT",
+    "AAVE/USDT:USDT",
+]
+
+# Добавляем AAVE в маппинги если ещё нет
+_base.SYMBOL_TO_BINANCE.setdefault("AAVE/USDT:USDT", "AAVEUSDT")
+_base.BINANCE_TO_SYMBOL.setdefault("AAVEUSDT", "AAVE/USDT:USDT")
+
+# Переопределяем список символов
+_base.SYMBOLS = _SMC_SYMBOLS
+_base.SYMBOL_TO_CURRENCY = {s: s.split("/")[0].replace("1000", "") for s in _SMC_SYMBOLS}
+
+# TON есть в дефолтном блэклисте — очищаем его, раз символы выбраны вручную
+_base.SYMBOL_BLACKLIST = set()
+
+# Размер позиции: $10 фиксировано, плечо x10
+_base.TRADE_USD_BASE = 10.0
+_base.TRADE_USD_MIN  = 10.0
+_base.TRADE_USD_MAX  = 10.0
+_base.BTC_TRADE_USD  = 10.0
+_base.LEVERAGE       = 10
+_base.BTC_LEVERAGE   = 10
+_base.LOW_LEVERAGE   = 10  # высоковолатильный режим тоже x10
+
+# Патчим risk_manager чтобы size() и leverage() использовали новые значения
+_base.risk_manager.size = lambda data, conf, regime_mult=1.0: 10.0
+_base.risk_manager.leverage = lambda data: 10
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  SMC CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════
+
+SMC_OB_LOOKBACK      = int(os.getenv("SMC_OB_LOOKBACK",     "30"))   # свечей назад для поиска OB
+SMC_FVG_LOOKBACK     = int(os.getenv("SMC_FVG_LOOKBACK",    "20"))   # свечей назад для FVG
+SMC_SWING_LOOKBACK   = int(os.getenv("SMC_SWING_LOOKBACK",  "10"))   # свечей для swing H/L
+SMC_BOS_LOOKBACK     = int(os.getenv("SMC_BOS_LOOKBACK",    "40"))   # свечей для BOS/ChoCh
+SMC_SWEEP_LOOKBACK   = int(os.getenv("SMC_SWEEP_LOOKBACK",  "20"))   # свечей для sweep
+SMC_MIN_SCORE        = int(os.getenv("SMC_MIN_SCORE",       "60"))   # минимальный SMC-score (повышен с 40)
+SMC_OB_PROXIMITY_PCT = float(os.getenv("SMC_OB_PROXIMITY",  "0.003")) # 0.3% от OB до цены
+SMC_FVG_PROXIMITY_PCT= float(os.getenv("SMC_FVG_PROXIMITY", "0.003")) # 0.3% попадание в FVG (ужесточено с 0.4%)
+SMC_DISC_MAX_PCT     = float(os.getenv("SMC_DISCOUNT_MAX",  "0.45"))  # <45% range = discount (ужесточено)
+SMC_PREM_MIN_PCT     = float(os.getenv("SMC_PREMIUM_MIN",   "0.55"))  # >55% range = premium (ужесточено)
+SMC_RVOL_MIN         = float(os.getenv("SMC_RVOL_MIN",      "0.65"))  # мин RVOL для SMC сигнала
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  CLAUDE SMC PROMPT — переопределяем системный промпт
+# ═══════════════════════════════════════════════════════════════════════════
+
+_SMC_SYSTEM_PROMPT = """You are a strict Smart Money Concepts (SMC) trade filter.
+Reply with ACCEPT or REJECT only. No explanations.
+
+REJECT if ANY condition is true:
+- No BOS or ChoCh confirmed (bos=false and choch=false)
+- No valid Order Block in range (ob_in_range=false)
+- side=LONG and market_structure is BEARISH or STRONG_BEARISH
+- side=SHORT and market_structure is BULLISH or STRONG_BULLISH
+- side=LONG and price is in Premium zone (premium=true)
+- side=SHORT and price is in Discount zone (discount=true)
+- No liquidity sweep before entry (sweep=false) and no FVG fill (fvg_fill=false)
+- rvol < 0.6
+- smc_score < 40
+
+ACCEPT only if:
+- BOS or ChoCh confirmed in correct direction
+- Price retesting OB or filling FVG
+- Liquidity sweep or FVG fill as inducement
+- Price in Discount (LONG) or Premium (SHORT)
+- rvol >= 0.6 and smc_score >= 40
+
+If unsure: REJECT
+Output one word only: ACCEPT or REJECT"""
+
+# Патчим системный промпт в модуле claude_integration если он загружен
+try:
+    import sys as _sys
+    _claude_mod = _sys.modules.get("claude_integration") or _sys.modules.get("trading_bot_v8_3.claude_integration")
+    if _claude_mod and hasattr(_claude_mod, "_SYSTEM_PROMPT"):
+        _claude_mod._SYSTEM_PROMPT = _SMC_SYSTEM_PROMPT
+except Exception:
+    pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  SMC CORE FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _swing_highs_lows(highs: np.ndarray, lows: np.ndarray, n: int = 5) -> Tuple[List[int], List[int]]:
+    """Возвращает индексы swing highs и swing lows.
+    Swing high: highs[i] > max(highs[i-n:i]) AND highs[i] > max(highs[i+1:i+n+1])
+    """
+    sh, sl = [], []
+    length = len(highs)
+    for i in range(n, length - n):
+        if highs[i] == max(highs[max(0, i-n):i+n+1]):
+            sh.append(i)
+        if lows[i] == min(lows[max(0, i-n):i+n+1]):
+            sl.append(i)
+    return sh, sl
+
+
+def detect_smc_market_structure(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    lookback: int = 40,
+) -> Dict:
+    """
+    Определяет рыночную структуру SMC: HH/HL/LH/LL + BOS/ChoCh.
+
+    Returns dict:
+        structure:  'BULLISH' | 'BEARISH' | 'RANGING'
+        bos_long:   True — слом медвежьей структуры (BOS вверх)
+        bos_short:  True — слом бычьей структуры (BOS вниз)
+        choch_long: True — смена характера (ChoCh → разворот вверх)
+        choch_short:True — смена характера (ChoCh → разворот вниз)
+        last_bos_price: float — цена последнего BOS/ChoCh
+        prev_swing_high: float
+        prev_swing_low:  float
+    """
+    result = {
+        "structure":       "RANGING",
+        "bos_long":        False,
+        "bos_short":       False,
+        "choch_long":      False,
+        "choch_short":     False,
+        "last_bos_price":  0.0,
+        "prev_swing_high": 0.0,
+        "prev_swing_low":  0.0,
+    }
+    try:
+        n = min(lookback, len(highs))
+        if n < 10:
+            return result
+        h = highs[-n:]
+        l = lows[-n:]
+        c = closes[-n:]
+
+        sh_idx, sl_idx = _swing_highs_lows(h, l, n=3)
+        if len(sh_idx) < 2 or len(sl_idx) < 2:
+            return result
+
+        # Последние 2 swing highs и lows
+        sh2 = [float(h[i]) for i in sh_idx[-2:]]
+        sl2 = [float(l[i]) for i in sl_idx[-2:]]
+        last_close = float(c[-1])
+
+        result["prev_swing_high"] = sh2[-1]
+        result["prev_swing_low"]  = sl2[-1]
+
+        # Структура: HH/HL = BULLISH, LH/LL = BEARISH
+        hh = sh2[1] > sh2[0]
+        hl = sl2[1] > sl2[0]
+        lh = sh2[1] < sh2[0]
+        ll = sl2[1] < sl2[0]
+
+        if hh and hl:
+            result["structure"] = "BULLISH"
+        elif lh and ll:
+            result["structure"] = "BEARISH"
+        else:
+            result["structure"] = "RANGING"
+
+        # BOS LONG: цена закрылась ВЫШЕ последнего swing high (пробой вверх в любой структуре)
+        if last_close > sh2[-1]:
+            result["bos_long"]       = True
+            result["last_bos_price"] = sh2[-1]
+
+        # BOS SHORT: цена закрылась НИЖЕ последнего swing low (пробой вниз в любой структуре)
+        if last_close < sl2[-1]:
+            result["bos_short"]      = True
+            result["last_bos_price"] = sl2[-1]
+
+        # ChoCh LONG: структура медвежья, но цена впервые пробила LH вверх (смена характера)
+        if not result["bos_long"] and (lh or result["structure"] == "RANGING") and last_close > sh2[-1] * 0.999:
+            result["choch_long"]     = True
+            result["last_bos_price"] = sh2[-1]
+
+        # ChoCh SHORT: структура бычья, но цена впервые пробила HL вниз (смена характера)
+        if not result["bos_short"] and (hl or result["structure"] == "RANGING") and last_close < sl2[-1] * 1.001:
+            result["choch_short"]    = True
+            result["last_bos_price"] = sl2[-1]
+
+    except Exception as e:
+        logger.debug("detect_smc_market_structure: %s", e)
+
+    return result
+
+
+def find_order_blocks(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    side: str,
+    lookback: int = 30,
+) -> Optional[Dict]:
+    """
+    Ищет последний валидный Order Block для заданного side.
+
+    Bullish OB: последняя медвежья свеча (close < open) перед сильным бычьим импульсом
+    Bearish OB: последняя бычья свеча (close > open) перед сильным медвежьим импульсом
+
+    Returns: {"top": float, "bottom": float, "index": int} или None
+    """
+    try:
+        n = min(lookback, len(closes) - 2)
+        if n < 5:
+            return None
+
+        o = opens[-n-1:-1]
+        h = highs[-n-1:-1]
+        l = lows[-n-1:-1]
+        c = closes[-n-1:-1]
+
+        # Средний ATR для определения "импульса"
+        atr_arr = np.abs(c[1:] - c[:-1])
+        atr_avg = float(np.mean(atr_arr)) if len(atr_arr) > 0 else 0.0
+        impulse_min = atr_avg * 1.5
+
+        if side == "LONG":
+            # Ищем bullish OB: медвежья свеча, за которой идёт бычий импульс
+            for i in range(len(c) - 2, 0, -1):
+                bearish = c[i] < o[i]
+                if not bearish:
+                    continue
+                # Следующие 1-3 свечи — бычий импульс
+                nxt_move = float(max(c[i+1:i+4])) - float(c[i]) if i+4 <= len(c) else float(c[-1]) - float(c[i])
+                if nxt_move > impulse_min:
+                    return {
+                        "top":    float(max(o[i], c[i])),
+                        "bottom": float(min(o[i], c[i])),
+                        "index":  i,
+                    }
+        else:  # SHORT — bearish OB
+            for i in range(len(c) - 2, 0, -1):
+                bullish = c[i] > o[i]
+                if not bullish:
+                    continue
+                nxt_move = float(c[i]) - float(min(c[i+1:i+4])) if i+4 <= len(c) else float(c[i]) - float(c[-1])
+                if nxt_move > impulse_min:
+                    return {
+                        "top":    float(max(o[i], c[i])),
+                        "bottom": float(min(o[i], c[i])),
+                        "index":  i,
+                    }
+    except Exception as e:
+        logger.debug("find_order_blocks(%s): %s", side, e)
+    return None
+
+
+def find_fvg(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    side: str,
+    lookback: int = 20,
+) -> Optional[Dict]:
+    """
+    Fair Value Gap: трёхсвечный имбаланс.
+
+    Bullish FVG: low[i+2] > high[i]   (gap вверх между свечами i и i+2)
+    Bearish FVG: high[i+2] < low[i]   (gap вниз)
+
+    Returns: {"top": float, "bottom": float} или None
+    """
+    try:
+        n = min(lookback, len(closes) - 2)
+        if n < 3:
+            return None
+        h = highs[-(n+2):]
+        l = lows[-(n+2):]
+
+        # Ищем самый свежий FVG
+        for i in range(len(h) - 3, -1, -1):
+            if side == "LONG":
+                # Bullish FVG: candle[i+2].low > candle[i].high
+                if l[i+2] > h[i]:
+                    return {"top": float(l[i+2]), "bottom": float(h[i])}
+            else:
+                # Bearish FVG: candle[i+2].high < candle[i].low
+                if h[i+2] < l[i]:
+                    return {"top": float(l[i]), "bottom": float(h[i+2])}
+    except Exception as e:
+        logger.debug("find_fvg(%s): %s", side, e)
+    return None
+
+
+def detect_liquidity_sweep(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    side: str,
+    lookback: int = 20,
+) -> bool:
+    """
+    Определяет захват ликвидности (sweep):
+
+    Для LONG: цена взяла EQL (равные минимумы) и развернулась вверх.
+    Для SHORT: цена взяла EQH (равные максимумы) и развернулась вниз.
+
+    EQL/EQH = две или более свечи с близкими экстремумами (tolerance 0.05% ATR).
+    Sweep = пробой уровня + закрытие обратно.
+    """
+    try:
+        n = min(lookback, len(closes))
+        if n < 5:
+            return False
+        h = highs[-n:]
+        l = lows[-n:]
+        c = closes[-n:]
+
+        atr = float(np.mean(np.abs(np.diff(c[-10:])))) if len(c) >= 10 else float(np.std(c)) * 0.5
+        tol = atr * 0.3
+
+        if side == "LONG":
+            # Ищем EQL: два минимума с разницей < tol
+            for i in range(len(l) - 3, 0, -1):
+                for j in range(i - 1, max(0, i - 6), -1):
+                    if abs(l[i] - l[j]) < tol:
+                        eq_level = (l[i] + l[j]) / 2.0
+                        # Sweep: последняя свеча пробила уровень и закрылась выше
+                        last_low   = float(l[-1])
+                        last_close = float(c[-1])
+                        if last_low < eq_level and last_close > eq_level:
+                            return True
+        else:  # SHORT
+            for i in range(len(h) - 3, 0, -1):
+                for j in range(i - 1, max(0, i - 6), -1):
+                    if abs(h[i] - h[j]) < tol:
+                        eq_level   = (h[i] + h[j]) / 2.0
+                        last_high  = float(h[-1])
+                        last_close = float(c[-1])
+                        if last_high > eq_level and last_close < eq_level:
+                            return True
+    except Exception as e:
+        logger.debug("detect_liquidity_sweep(%s): %s", side, e)
+    return False
+
+
+def premium_discount_zone(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    price: float,
+    lookback: int = 40,
+) -> Dict:
+    """
+    Определяет положение цены в Premium/Discount зоне последнего свинга.
+
+    Equilibrium = 50% от диапазона High-Low.
+    Discount: price < 50% (LONG зона).
+    Premium:  price > 50% (SHORT зона).
+
+    Returns: {"premium": bool, "discount": bool, "pct": float}
+    """
+    try:
+        n = min(lookback, len(highs))
+        if n < 5:
+            return {"premium": False, "discount": False, "pct": 0.5}
+        h = float(np.max(highs[-n:]))
+        l = float(np.min(lows[-n:]))
+        rng = h - l
+        if rng < 1e-10:
+            return {"premium": False, "discount": False, "pct": 0.5}
+        pct = (price - l) / rng
+        return {
+            "premium":  pct > SMC_PREM_MIN_PCT,
+            "discount": pct < SMC_DISC_MAX_PCT,
+            "pct":      round(pct, 4),
+        }
+    except Exception as e:
+        logger.debug("premium_discount_zone: %s", e)
+        return {"premium": False, "discount": False, "pct": 0.5}
+
+
+def compute_smc_score(
+    ms: Dict,
+    ob: Optional[Dict],
+    fvg: Optional[Dict],
+    sweep: bool,
+    pd_zone: Dict,
+    price: float,
+    side: str,
+    rvol: float,
+) -> Tuple[int, List[str]]:
+    """
+    SMC Entry Score (0-100+):
+
+      BOS/ChoCh:    +30  (основной сигнал)
+      Order Block:  +25  (цена в зоне OB)
+      FVG fill:     +20  (цена попала в FVG)
+      Liq Sweep:    +20  (inducement подтверждён)
+      Premium/Disc: +15  (правильная зона)
+      RVOL >1.0:    +10  (объём подтверждает)
+      RVOL >1.5:    +15
+
+    Штрафы:
+      Против структуры: -30
+      Против P/D зоны:  -20
+    """
+    score = 0
+    reasons: List[str] = []
+
+    try:
+        # BOS / ChoCh
+        if side == "LONG":
+            if ms.get("bos_long"):
+                score += 30; reasons.append("BOS_LONG+30")
+            elif ms.get("choch_long"):
+                score += 30; reasons.append("CHOCH_LONG+30")
+            # Против структуры
+            if ms.get("structure") in ("BEARISH",) and not ms.get("bos_long") and not ms.get("choch_long"):
+                score -= 30; reasons.append("AGAINST_STRUCT-30")
+        else:  # SHORT
+            if ms.get("bos_short"):
+                score += 30; reasons.append("BOS_SHORT+30")
+            elif ms.get("choch_short"):
+                score += 30; reasons.append("CHOCH_SHORT+30")
+            if ms.get("structure") in ("BULLISH",) and not ms.get("bos_short") and not ms.get("choch_short"):
+                score -= 30; reasons.append("AGAINST_STRUCT-30")
+
+        # Order Block
+        if ob:
+            ob_top = ob.get("top", 0.0)
+            ob_bot = ob.get("bottom", 0.0)
+            in_ob  = ob_bot * (1 - SMC_OB_PROXIMITY_PCT) <= price <= ob_top * (1 + SMC_OB_PROXIMITY_PCT)
+            if in_ob:
+                score += 25; reasons.append(f"OB_IN_RANGE+25({ob_bot:.4f}-{ob_top:.4f})")
+            else:
+                reasons.append(f"OB_MISS({ob_bot:.4f}-{ob_top:.4f})")
+
+        # FVG fill
+        if fvg:
+            fvg_top = fvg.get("top", 0.0)
+            fvg_bot = fvg.get("bottom", 0.0)
+            in_fvg  = fvg_bot * (1 - SMC_FVG_PROXIMITY_PCT) <= price <= fvg_top * (1 + SMC_FVG_PROXIMITY_PCT)
+            if in_fvg:
+                score += 20; reasons.append(f"FVG_FILL+20({fvg_bot:.4f}-{fvg_top:.4f})")
+
+        # Liquidity Sweep
+        if sweep:
+            score += 20; reasons.append("LIQ_SWEEP+20")
+
+        # Premium/Discount
+        if side == "LONG":
+            if pd_zone.get("discount"):
+                score += 15; reasons.append(f"DISCOUNT+15(pct={pd_zone['pct']:.2f})")
+            elif pd_zone.get("premium"):
+                score -= 20; reasons.append(f"PREMIUM_LONG-20(pct={pd_zone['pct']:.2f})")
+        else:  # SHORT
+            if pd_zone.get("premium"):
+                score += 15; reasons.append(f"PREMIUM+15(pct={pd_zone['pct']:.2f})")
+            elif pd_zone.get("discount"):
+                score -= 20; reasons.append(f"DISCOUNT_SHORT-20(pct={pd_zone['pct']:.2f})")
+
+        # RVOL
+        if rvol >= 1.5:
+            score += 15; reasons.append(f"RVOL_HIGH+15({rvol:.2f})")
+        elif rvol >= 1.0:
+            score += 10; reasons.append(f"RVOL_OK+10({rvol:.2f})")
+        elif rvol < SMC_RVOL_MIN:
+            score -= 10; reasons.append(f"RVOL_LOW-10({rvol:.2f})")
+
+    except Exception as e:
+        logger.error("compute_smc_score: %s", e)
+
+    return score, reasons
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  SMC SIGNAL SCAN — заменяем scan_signals из v8.3
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Кэш SMC структур по символам
+_smc_cache: Dict[str, Dict] = {}
+_smc_cache_ts: Dict[str, float] = {}
+SMC_CACHE_TTL = 30  # секунд
+
+# Дедупликация сигналов: не повторяем open_trade для того же символа+стороны в течение 60 сек
+_smc_last_attempt: Dict[str, float] = {}   # key = "SYMBOL:SIDE"
+SMC_SIGNAL_COOLDOWN = 60  # секунд между попытками открыть одну и ту же позицию
+
+# Подавление лог-спама: один и тот же заблокированный сигнал не логируем чаще 1 раза в 60 сек
+_smc_last_log: Dict[str, float] = {}       # key = "SYMBOL:SIDE:SCORE"
+SMC_LOG_COOLDOWN = 60  # секунд
+
+
+async def scan_signals():  # noqa: F811  (переопределяем функцию базового модуля)
+    """SMC-версия scan_signals. Полностью заменяет RSI/HYBRID логику."""
+    global _scan_counter
+    _scan_counter += 1
+
+    _current_hour_utc = _base.datetime.now(_base.timezone.utc).hour
+
+    if _scan_counter % _base.CANDLE_LOG_INTERVAL == 0:
+        counts = {
+            s.split("/")[0]: (
+                f"{len(_base.ohlcv_cache.get(s, []))}/"
+                f"{len(_base.ohlcv_htf_cache.get(s, []))}"
+            )
+            for s in _base.SYMBOLS
+        }
+        logger.info(
+            "SMC CANDLE_COUNTS: %s",
+            " | ".join(f"{k}={v}" for k, v in counts.items()),
+        )
+
+    for symbol in _base.SYMBOLS:
+        _sym_base = symbol.split("/")[0].replace("1000", "").upper()
+        if _sym_base in _base.SYMBOL_BLACKLIST:
+            continue
+        if _current_hour_utc in _base.BLOCKED_HOURS_UTC:
+            if _scan_counter % 60 == 1:
+                logger.info("🕐 HOUR_BLOCK UTC=%d blocked", _current_hour_utc)
+            continue
+
+        d = _base.latest_indicators.get(symbol)
+        if not d:
+            continue
+
+        if symbol in _base.positions:
+            continue
+
+        if time.time() < _base._bad_rsi_skip.get(symbol, 0):
+            continue
+
+        # Cooldown check
+        cd_until = _base.cooldown_map.get(symbol, 0)
+        if time.time() < cd_until:
+            continue
+
+        # ── получаем OHLCV данные ────────────────────────────────────────
+        ohlcv = _base.ohlcv_cache.get(symbol, [])
+        ohlcv_htf = _base.ohlcv_htf_cache.get(symbol, [])
+
+        # Используем HTF (15m) для SMC структуры — больше смысла
+        src = ohlcv_htf if len(ohlcv_htf) >= 20 else ohlcv
+        if len(src) < 20:
+            continue
+
+        try:
+            arr_o = np.array([float(c[1]) for c in src], dtype=float)
+            arr_h = np.array([float(c[2]) for c in src], dtype=float)
+            arr_l = np.array([float(c[3]) for c in src], dtype=float)
+            arr_c = np.array([float(c[4]) for c in src], dtype=float)
+        except Exception:
+            continue
+
+        price  = float(d.get("price", arr_c[-1]))
+        rvol   = float(d.get("rvol", 1.0))
+        delta  = _base._get_tick_delta(symbol)
+
+        # ── SMC анализ (кэшируем 30 сек) ────────────────────────────────
+        now = time.time()
+        if now - _smc_cache_ts.get(symbol, 0) > SMC_CACHE_TTL:
+            ms   = detect_smc_market_structure(arr_h, arr_l, arr_c, SMC_BOS_LOOKBACK)
+            _smc_cache[symbol] = ms
+            _smc_cache_ts[symbol] = now
+        else:
+            ms = _smc_cache.get(symbol, {})
+
+        # ── определяем кандидатов на вход ────────────────────────────────
+        # Только BOS как основной триггер — ChoCh слишком шумный в RANGING
+        long_trigger  = ms.get("bos_long")
+        short_trigger = ms.get("bos_short")
+
+        # ChoCh разрешён в трендовой и RANGING структуре
+        if not long_trigger and ms.get("choch_long") and ms.get("structure") in ("BEARISH", "RANGING"):
+            long_trigger = True
+        if not short_trigger and ms.get("choch_short") and ms.get("structure") in ("BULLISH", "RANGING"):
+            short_trigger = True
+
+        if not long_trigger and not short_trigger:
+            # Периодический лог сканирования — показывает что бот работает даже без сигнала
+            if _scan_counter % 6 == 1:
+                _sh = ms.get("prev_swing_high", 0.0)
+                _sl = ms.get("prev_swing_low", 0.0)
+                _pct_to_sh = (_sh / price - 1) * 100 if _sh and price else 0
+                _pct_to_sl = (price / _sl - 1) * 100 if _sl and price else 0
+                logger.info(
+                    "🔍 SMC_SCAN %s struct=%s RVOL=%.2f | to_BOS_L=+%.2f%% to_BOS_S=-%.2f%% — no trigger",
+                    symbol, ms.get("structure", "?"), rvol,
+                    _pct_to_sh, _pct_to_sl,
+                )
+            continue
+
+        # ── Разрешаем обе стороны или одну ───────────────────────────────
+        if long_trigger and short_trigger:
+            if ms.get("structure") == "BULLISH":
+                short_trigger = False
+            elif ms.get("structure") == "BEARISH":
+                long_trigger = False
+            else:
+                if delta >= 0:
+                    short_trigger = False
+                else:
+                    long_trigger = False
+
+        side = "LONG" if long_trigger else "SHORT"
+
+        # ── Глобальный режим — жёсткая блокировка против тренда ──────────
+        # В BEARISH рынке не открываем LONG вообще (сегодняшние убытки — именно это)
+        if side == "LONG" and _base.current_regime in ("STRONG_BEARISH", "BEARISH"):
+            logger.info("🚫 SMC LONG blocked %s — global regime BEARISH", symbol)
+            continue
+        if side == "SHORT" and _base.current_regime in ("STRONG_BULLISH", "BULLISH"):
+            logger.info("🚫 SMC SHORT blocked %s — global regime BULLISH", symbol)
+            continue
+
+        # ── Поиск OB, FVG, Sweep, P/D ────────────────────────────────────
+        ob     = find_order_blocks(arr_o, arr_h, arr_l, arr_c, side, SMC_OB_LOOKBACK)
+        fvg    = find_fvg(arr_h, arr_l, arr_c, side, SMC_FVG_LOOKBACK)
+        sweep  = detect_liquidity_sweep(arr_h, arr_l, arr_c, side, SMC_SWEEP_LOOKBACK)
+        pd_zone= premium_discount_zone(arr_h, arr_l, price, lookback=40)
+
+        # ── Считаем SMC score ─────────────────────────────────────────────
+        smc_score, score_reasons = compute_smc_score(
+            ms=ms, ob=ob, fvg=fvg, sweep=sweep,
+            pd_zone=pd_zone, price=price, side=side, rvol=rvol,
+        )
+
+        # Подавляем лог-спам: одинаковый заблокированный сигнал не чаще 1 раза в 60 сек
+        _log_key = f"{symbol}:{side}:{smc_score}"
+        _log_now = time.time()
+        _should_log = _log_now - _smc_last_log.get(_log_key, 0) > SMC_LOG_COOLDOWN
+        if _should_log:
+            _smc_last_log[_log_key] = _log_now
+            logger.info(
+                "📐 SMC %s %s | struct=%s BOS_L=%s BOS_S=%s ChoCh_L=%s ChoCh_S=%s "
+                "OB=%s FVG=%s sweep=%s disc=%s prem=%s RVOL=%.2f score=%d [%s]",
+                symbol, side,
+                ms.get("structure", "?"),
+                ms.get("bos_long"), ms.get("bos_short"),
+                ms.get("choch_long"), ms.get("choch_short"),
+                bool(ob), bool(fvg), sweep,
+                pd_zone.get("discount"), pd_zone.get("premium"),
+                rvol, smc_score,
+                ", ".join(score_reasons) if score_reasons else "-",
+            )
+
+        if smc_score < SMC_MIN_SCORE:
+            if _should_log:
+                logger.info("⚠️ SMC_SKIP %s %s score=%d < %d", symbol, side, smc_score, SMC_MIN_SCORE)
+            continue
+
+        # ── RVOL минимум ─────────────────────────────────────────────────
+        if rvol < SMC_RVOL_MIN:
+            if _should_log:
+                logger.info("🚫 SMC RVOL_SKIP %s %s rvol=%.2f < %.2f", symbol, side, rvol, SMC_RVOL_MIN)
+            continue
+
+        # ── Обязательное условие: хотя бы одно подтверждение ─────────────
+        # (OB in range ИЛИ FVG fill ИЛИ Sweep)
+        ob_in_range = False
+        if ob:
+            ob_top = ob.get("top", 0.0)
+            ob_bot = ob.get("bottom", 0.0)
+            ob_in_range = ob_bot * (1 - SMC_OB_PROXIMITY_PCT) <= price <= ob_top * (1 + SMC_OB_PROXIMITY_PCT)
+
+        fvg_fill = False
+        if fvg:
+            fvg_top = fvg.get("top", 0.0)
+            fvg_bot = fvg.get("bottom", 0.0)
+            fvg_fill = fvg_bot * (1 - SMC_FVG_PROXIMITY_PCT) <= price <= fvg_top * (1 + SMC_FVG_PROXIMITY_PCT)
+
+        # ── Минимум 2 подтверждения из {OB_in_range, FVG_fill, Sweep} ────
+        confirmations = sum([ob_in_range, fvg_fill, sweep])
+        if confirmations < 2:
+            if _should_log:
+                logger.info(
+                    "🚫 SMC WEAK_CONF %s %s — нужно 2 подтверждения (OB/FVG/Sweep), есть: OB=%s FVG=%s SW=%s",
+                    symbol, side, ob_in_range, fvg_fill, sweep,
+                )
+            continue
+
+        # ── Premium/Discount фильтр ─────────────────────────────────────
+        # LONG: нужен Discount ИЛИ это continuation BOS (BULLISH struct + BOS_L) ИЛИ score≥80
+        # SHORT: нужен Premium ИЛИ это continuation BOS (BEARISH struct + BOS_S) ИЛИ score≥80
+        _pd_pct = pd_zone.get("pct", 0.5)
+        if side == "LONG":
+            continuation_bos = ms.get("bos_long") and ms.get("structure") == "BULLISH"
+            bos_high_score   = ms.get("bos_long") and smc_score >= 80
+            if not pd_zone.get("discount") and not continuation_bos and not bos_high_score:
+                if _should_log:
+                    logger.info(
+                        "🚫 SMC PD_BLOCK %s LONG — не в Discount зоне (pct=%.2f, нужно <%.2f)",
+                        symbol, _pd_pct, SMC_DISC_MAX_PCT,
+                    )
+                continue
+        else:  # SHORT
+            continuation_bos = ms.get("bos_short") and ms.get("structure") == "BEARISH"
+            bos_high_score   = ms.get("bos_short") and smc_score >= 80
+            if not pd_zone.get("premium") and not continuation_bos and not bos_high_score:
+                if _should_log:
+                    logger.info(
+                        "🚫 SMC PD_BLOCK %s SHORT — не в Premium зоне (pct=%.2f, нужно >%.2f)",
+                        symbol, _pd_pct, SMC_PREM_MIN_PCT,
+                    )
+                continue
+
+        # ── Confidence для риск-менеджера ────────────────────────────────
+        # SMC conf: нормализуем score 40-100 → 0.4-0.85
+        conf = min(0.85, max(0.4, smc_score / 120.0))
+        local_regime = "BULLISH" if side == "LONG" else "BEARISH"
+
+        logger.info(
+            "   ↳ ⚡ SMC SIGNAL %s %s conf=%.2f score=%d struct=%s",
+            symbol, side, conf, smc_score, ms.get("structure", "?"),
+        )
+        # ── SMC SL: ставим под/над Order Block (ближе к цене = меньше убыток) ──
+        _smc_sl_override = None
+        if ob:
+            _ob_buf = ob.get("bottom", 0.0) if side == "LONG" else ob.get("top", 0.0)
+            if _ob_buf > 0:
+                # LONG: SL = нижняя граница OB − 0.1% буфер
+                # SHORT: SL = верхняя граница OB + 0.1% буфер
+                if side == "LONG":
+                    _smc_sl_override = _ob_buf * (1 - 0.001)
+                    if _smc_sl_override >= price:  # OB выше цены — не используем
+                        _smc_sl_override = None
+                else:
+                    _smc_sl_override = _ob_buf * (1 + 0.001)
+                    if _smc_sl_override <= price:  # OB ниже цены — не используем
+                        _smc_sl_override = None
+        # ── Claude AI валидация ───────────────────────────────────────────
+        if _base._claude is not None:
+            try:
+                _claude_signal_data = {
+                    "side":           side,
+                    "smc_score":      smc_score,
+                    "market_structure": ms.get("structure", "RANGING"),
+                    "bos":            ms.get("bos_long") or ms.get("bos_short"),
+                    "choch":          ms.get("choch_long") or ms.get("choch_short"),
+                    "ob_in_range":    ob_in_range,
+                    "fvg_fill":       fvg_fill,
+                    "sweep":          sweep,
+                    "discount":       pd_zone.get("discount"),
+                    "premium":        pd_zone.get("premium"),
+                    "pd_pct":         pd_zone.get("pct", 0.5),
+                    "rvol":           round(rvol, 2),
+                    "delta":          round(delta, 3),
+                    "entry_price":    round(price, 4),
+                    "confidence":     round(conf, 3),
+                }
+                _claude_valid, _claude_reason = await _base._claude.validate_signal(symbol, _claude_signal_data)
+                if not _claude_valid:
+                    logger.info("🤖 CLAUDE_REJECT %s %s — %s", symbol, side, _claude_reason)
+                    continue
+                logger.info("🤖 CLAUDE_ACCEPT %s %s — %s", symbol, side, _claude_reason)
+            except Exception as _ce:
+                logger.debug("Claude SMC validation error %s: %s", symbol, _ce)
+
+        # ── Открываем сделку ─────────────────────────────────────────────
+        _attempt_key = f"{symbol}:{side}"
+        _now = time.time()
+        if _now - _smc_last_attempt.get(_attempt_key, 0) < SMC_SIGNAL_COOLDOWN:
+            continue  # уже пытались открыть эту позицию — ждём cooldown
+        _smc_last_attempt[_attempt_key] = _now
+
+        if _smc_sl_override:
+            _smc_sl_overrides[symbol] = _smc_sl_override
+        await _base.open_trade(
+            symbol=symbol,
+            side=side,
+            base_conf=conf,
+            regime_mult=1.0,
+            entry_score=smc_score,
+            _local_regime=local_regime,
+            _adaptive_threshold=SMC_MIN_SCORE,
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  ПАТЧИМ scan_signals в базовом модуле чтобы event loop вызывал нашу версию
+# ═══════════════════════════════════════════════════════════════════════════
+_base.scan_signals = scan_signals
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  SMC SL OVERRIDE — патчим _ot_compute_sizing чтобы применять OB-based SL
+# ═══════════════════════════════════════════════════════════════════════════
+_smc_sl_overrides: Dict[str, float] = {}
+
+_orig_ot_compute_sizing = _base._ot_compute_sizing
+
+def _smc_ot_compute_sizing(symbol, side, data, final_conf, regime_mult, _local_regime):
+    sizing = _orig_ot_compute_sizing(symbol, side, data, final_conf, regime_mult, _local_regime)
+    if sizing is not None and symbol in _smc_sl_overrides:
+        ob_sl = _smc_sl_overrides.pop(symbol)
+        if ob_sl and ob_sl > 0:
+            price = sizing["price"]
+            # Применяем OB SL только если он разумный (не дальше 5% от цены)
+            if side == "LONG" and ob_sl < price and (price - ob_sl) / price < 0.05:
+                old_sl = sizing["sl"]
+                sizing["sl"] = ob_sl
+                # Пересчитываем TP пропорционально чтобы R:R оставался ≥2.0
+                tp_dist = abs(sizing["tp"] - price)
+                sl_dist = abs(price - ob_sl)
+                if sl_dist > 0 and tp_dist / sl_dist < 2.0:
+                    sizing["tp"] = price + sl_dist * 2.5
+                logger.info("🎯 SMC OB-SL applied %s LONG: %.4f → %.4f (OB-based)", symbol, old_sl, ob_sl)
+            elif side == "SHORT" and ob_sl > price and (ob_sl - price) / price < 0.05:
+                old_sl = sizing["sl"]
+                sizing["sl"] = ob_sl
+                tp_dist = abs(price - sizing["tp"])
+                sl_dist = abs(ob_sl - price)
+                if sl_dist > 0 and tp_dist / sl_dist < 2.0:
+                    sizing["tp"] = price - sl_dist * 2.5
+                logger.info("🎯 SMC OB-SL applied %s SHORT: %.4f → %.4f (OB-based)", symbol, old_sl, ob_sl)
+    return sizing
+
+_base._ot_compute_sizing = _smc_ot_compute_sizing
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  ТОЧКА ВХОДА — делегируем в main() базового модуля
+# ═══════════════════════════════════════════════════════════════════════════
+if __name__ == "__main__":
+    import asyncio as _asyncio
+    print(f"[SMC Bot] Запуск SMC-версии поверх trading_bot_v8_3")
+    print(f"[SMC Bot] Стратегия: BOS/ChoCh + Order Blocks + FVG + Liquidity Sweep + P/D Zones")
+    print(f"[SMC Bot] Claude AI валидация: {'ВКЛЮЧЕНА' if os.getenv('ANTHROPIC_API_KEY') else 'ВЫКЛЮЧЕНА (нет ключа)'}")
+    _asyncio.run(_base.main())

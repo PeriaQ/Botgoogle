@@ -1,0 +1,17 @@
+{
+  "created_at_local": "2026-06-01T03:51:19",
+  "active_dataset": "training_dataset.jsonl",
+  "legacy_backup": "training_dataset.legacy_all_strategies_20260601_035119.jsonl",
+  "filter": {
+    "strategy": "AMR",
+    "strategy_version": "amr_v9_recovery_shadow_2026_05_20"
+  },
+  "source_rows": 890,
+  "source_bad_json_rows": 0,
+  "kept_rows": 163,
+  "dropped_rows": 727,
+  "kept_pnl_sum": 5.0303,
+  "kept_wins": 100,
+  "kept_losses": 63,
+  "kept_winrate_pct": 61.35
+}

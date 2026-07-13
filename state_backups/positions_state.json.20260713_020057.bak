@@ -1,0 +1,22 @@
+{
+  "CAP/USDT:USDT": {
+    "side": "LONG",
+    "entry_price": 0.01714,
+    "amount": 1024.0,
+    "leverage": 10,
+    "sl": 0.01689,
+    "tp": 0.01775,
+    "open_time": 1783904836.538,
+    "trail_sl": 0.0,
+    "confidence": null,
+    "score": null,
+    "trend": "BEARISH",
+    "regime": "BEARISH",
+    "order_id": "",
+    "size_usd": 17.5514,
+    "_reconciled": true,
+    "live_price": 0.01699527,
+    "pnl_usd": -0.14820351999999914,
+    "pnl_pct": -0.8443990665110803
+  }
+}

@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+# Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Private / Configuration
+.env
+.env.*
+!.env.example
+bot_settings.json
+positions_state.json
+positions_state.json.bak*
+pnl_state.json
+
+# Database & Logs
+*.db
+*.log
+*.pid
+.bot.lock
+.bot.pid
+.dashboard.pid
+.webui.pid
+.scanner.pid
+.stress_bot.pid
+.production_watchdog.lock
+.production_watchdog.pid
+
+# Cache & Data
+.news_cache.json
+.news_cache.json.bak
+amr_cooldowns.json
+amr_reconciliation_audit.jsonl
+amr_state_audit.jsonl
+amr_universe_audit.jsonl
+amr_shadow_signals.jsonl
+recent_bot.log
+equity_curve.jsonl
+testnet_lag_log.jsonl
+testnet_equity_curve.jsonl
+testnet_journal.csv
+testnet_training_dataset.jsonl
+
+# Scratch and Temp files
+scratch/
+validation/
+.vscode/
+.codex_tmp/
+Новий Текстовий документ.txt
+*.Identifier
+*.tar.gz

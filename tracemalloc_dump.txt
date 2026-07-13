@@ -1,0 +1,21 @@
+=== Memory Dump at 1782258642.5992198 ===
+<frozen importlib._bootstrap_external>:511: size=122 MiB, count=832644, average=154 B
+/usr/lib/python3.14/asyncio/sslproto.py:278: size=16.8 MiB, count=134, average=128 KiB
+/usr/lib/python3.14/json/decoder.py:361: size=12.2 MiB, count=218235, average=59 B
+<frozen importlib._bootstrap>:491: size=12.1 MiB, count=91664, average=139 B
+/home/ubuntu/bot/trading_bot_v8_3.py:1416: size=9598 KiB, count=174344, average=56 B
+<frozen abc>:106: size=8890 KiB, count=27084, average=336 B
+/home/ubuntu/bot/websocket_engine.py:257: size=6855 KiB, count=54821, average=128 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/ccxt/base/types.py:34: size=4815 KiB, count=57332, average=86 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/ccxt/base/exchange.py:2023: size=4696 KiB, count=200354, average=24 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/scipy/_lib/_array_api.py:847: size=3754 KiB, count=474, average=8109 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/ccxt/async_support/binance.py:4979: size=2936 KiB, count=12958, average=232 B
+/usr/lib/python3.14/linecache.py:188: size=1716 KiB, count=17701, average=99 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/ccxt/base/exchange.py:1105: size=1336 KiB, count=5993, average=228 B
+<frozen abc>:123: size=1328 KiB, count=11887, average=114 B
+/home/ubuntu/bot/websocket_engine.py:263: size=1285 KiB, count=54821, average=24 B
+/home/ubuntu/bot/websocket_engine.py:262: size=1285 KiB, count=54821, average=24 B
+/home/ubuntu/bot/websocket_engine.py:261: size=1285 KiB, count=54821, average=24 B
+/home/ubuntu/bot/websocket_engine.py:260: size=1285 KiB, count=54821, average=24 B
+/home/ubuntu/bot/websocket_engine.py:259: size=1285 KiB, count=54821, average=24 B
+/home/ubuntu/bot/venv/lib/python3.14/site-packages/ccxt/base/exchange.py:878: size=1218 KiB, count=38963, average=32 B
